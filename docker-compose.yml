@@ -1,0 +1,58 @@
+version: "3.9"
+
+# TranscriptAI — docker-compose.yml
+#
+# Standard deployment (requires NIM_API_KEY or GROQ_API_KEY in .env):
+#   docker compose up
+#
+# Local Ollama deployment (no API key required):
+#   docker compose --profile ollama up
+#   docker compose exec ollama ollama pull qwen2.5:7b
+#
+# Open: http://localhost:7860
+
+services:
+
+  app:
+    build: .
+    ports:
+      - "7860:7860"
+    env_file:
+      - .env
+    environment:
+      # Provider auto-selects: NIM → Groq → Ollama → rule-based fallback.
+      # Set TRANSCRIPT_AI_PROVIDER=groq or =ollama to force a specific path.
+      TRANSCRIPT_AI_PROVIDER: ${TRANSCRIPT_AI_PROVIDER:-auto}
+      # When the ollama profile is active, route to the sidecar container.
+      OLLAMA_URL: http://ollama:11434/api/generate
+    depends_on:
+      ollama:
+        condition: service_healthy
+        required: false   # app starts even when ollama profile is not active
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles:
+      - ollama                      # only started with --profile ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama   # persists downloaded models across restarts
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  ollama_data:
+    driver: local

@@ -1,44 +1,48 @@
-# speaker_normalizer.py — v3.1
+# speaker_normalizer.py — v3.2
 # Speaker Normalization + Role Extraction
 #
-# v3.0 → v3.1 changes:
+# v3.1 → v3.2 changes:
 #
-# N1 FIX: extract_all_speakers() now delegates to speaker_detector.detect_speakers().
-#         The previous implementation used its own single-pattern regex which had the
-#         same timestamp-colon bug fixed in speaker_detector: "Kunal Bisht  12:34 PM"
-#         produced "Kunal Bisht  12" as the speaker name because the colon in 12:34
-#         was matched before the speaker colon. This made unify_speakers_in_result()
-#         build known_speakers from wrong names → _best_match() could never find them.
+# N4 FIX: [NAME_N] placeholder merge regression.
+#   _same_person() (both imported path and inline fallback) collapsed
+#   [NAME_1] and [NAME_2] into the same token set {"name"} via:
+#     re.findall(r"[a-zA-Z']+", "[NAME_1]") → ["name"]
+#     re.findall(r"[a-zA-Z']+", "[NAME_2]") → ["name"]
+#   Both reduced to {"name"} → shorter.issubset(longer) → True → incorrect merge.
+#   Fix: added _is_numbered_placeholder() at module level and guard in both
+#   the imported wrapper and the inline fallback definition. Two [NAME_N]
+#   placeholders are the same person only when their full strings match exactly.
 #
-# N2 FIX: _best_match() substring check replaced with _same_person() from
-#         speaker_detector. The old "if n in known or known in n" was too broad:
-#         "Priya" matched "Priyanka" (substring), "Ali" matched "Alicia" (substring).
-#         _same_person() uses token intersection with a 3-char minimum guard so
-#         short strings don't false-positive against longer unrelated names.
+# N5 FIX: KeyError: 'talk_time_pct' at the diff-correction step.
+#   When total_pct == 0 (speakers with no talk_time_pct key), the rounding
+#   loop is skipped. The subsequent lines then used s["talk_time_pct"] (no
+#   .get() default), raising KeyError on any speaker missing the key.
+#   Two-line fix: changed to .get("talk_time_pct", 0) for the sum and
+#   .get("talk_time_pct", 0) + diff for the first-speaker correction.
 #
-# N3 FIX: Speaker deduplication at the bottom of unify_speakers_in_result() now
-#         uses _same_person() instead of exact dict-key matching. Previously
-#         "田中" and "Tanaka" (same person, different scripts) were kept as two
-#         separate speakers with split talk_time_pct. Now they are merged.
+# N6 FIX: extract_all_speakers() fallback regex excluded [NAME_N] labels.
+#   The fallback character class [A-Za-z\u3040-\u9FFF] does not match '['.
+#   Added \[NAME_\d+\] as a first alternate, mirroring the same fix applied
+#   to speaker_pat in action_item_extractor.py and speaker_detector.py.
+#   Only affects the ImportError fallback path — the primary detect_speakers()
+#   call is unchanged.
 #
-# Retained from v3.0:
-#   normalize_speaker_name() — strips role suffixes from raw labels
-#   extract_role_hint()      — seniority info (separate from name normalization)
-#   extract_role_hints()     — role hints for all speakers in transcript
-#   KNOWN_NAME_PAIRS         — Kanji↔Romaji cross-script mapping
-#   ROLE_ONLY_LABELS         — pure role labels skipped as speaker names
+# v3.1 retained unchanged:
+#   N1 FIX: extract_all_speakers() delegates to speaker_detector.detect_speakers()
+#   N2 FIX: _best_match() uses _same_person() from speaker_detector
+#   N3 FIX: Speaker deduplication uses _same_person() + cross-script map
 
 import re
 from utils.speaker_detector import detect_speakers
 
-# Common role suffixes to strip
+# ── Role suffix patterns ──────────────────────────────────────────────────────
 ROLE_PATTERNS = [
     r"\s*\([^)]*\)",
     r"\s*【[^】]*】",
-    r"[\s\-]*(さん|様|くん|ちゃん|先生|部長|課長|社長|専務|常務|係長|主任|San|san)\s*",  # \- added for Sato-san
+    r"[\s\-]*(さん|様|くん|ちゃん|先生|部長|課長|社長|専務|常務|係長|主任|San|san)\s*",
 ]
 
-# Kanji↔Romaji name mapping
+# ── Kanji↔Romaji name mapping ─────────────────────────────────────────────────
 try:
     from japanese_names import ROMAJI_TO_KANJI as _ROMAJI_TO_KANJI_FULL, KANJI_TO_ROMAJI
     KNOWN_NAME_PAIRS = {k: [v, v.capitalize()] for k, v in KANJI_TO_ROMAJI.items()}
@@ -56,13 +60,33 @@ for _kanji, _romaji_list in KNOWN_NAME_PAIRS.items():
     for _r in _romaji_list:
         _ROMAJI_TO_KANJI[_r.lower()] = _kanji
 
-# Pure role-only labels to skip as speaker names
+# ── Pure role-only labels ─────────────────────────────────────────────────────
 ROLE_ONLY_LABELS = {
-    "director", "pm", "manager", "lead", "developer",  # "dev" removed — common South Asian name
+    "director", "pm", "manager", "lead", "developer",
     "engineer", "sales", "hr", "cto", "ceo", "coo", "vp",
     "部長", "課長", "係長", "主任", "社長", "専務", "常務",
     "backend", "frontend", "backend dev", "frontend dev",
 }
+
+# ── N4 FIX: [NAME_N] placeholder detection ───────────────────────────────────
+# PII-masked placeholders produced by pii_masker.py follow the pattern
+# [NAME_N] where N is a positive integer. Two placeholders with different N
+# represent different people and must NEVER be merged by _same_person().
+#
+# The token-intersection logic in _same_person() strips brackets and digits via
+#   re.findall(r"[a-zA-Z']+", "[NAME_1]") → ["name"]
+#   re.findall(r"[a-zA-Z']+", "[NAME_2]") → ["name"]
+# Both reduce to {"name"} → subset check returns True → incorrect merge.
+#
+# This guard is applied in BOTH the imported _same_person wrapper and the
+# inline fallback definition inside unify_speakers_in_result().
+# DSA: O(1) — single regex match.
+_NUMBERED_PLACEHOLDER_RE = re.compile(r"^\[NAME_\d+\]$")
+
+
+def _is_numbered_placeholder(s: str) -> bool:
+    """Return True for PII-masked speaker labels like [NAME_1], [NAME_2]."""
+    return bool(_NUMBERED_PLACEHOLDER_RE.match(s.strip()))
 
 
 def normalize_speaker_name(raw: str) -> str:
@@ -72,10 +96,14 @@ def normalize_speaker_name(raw: str) -> str:
     "Tanaka (Director)" → "Tanaka"
     "田中部長"           → "田中"
     "Sato-san"           → "Sato"
+    "[NAME_1]"           → "[NAME_1]"  (placeholder preserved unchanged)
     "(PM)"               → ""  (role-only → empty)
-    "Dev)"               → "Dev"  (orphaned bracket stripped)
     """
     name = raw.strip()
+
+    # Pass [NAME_N] placeholders through unchanged — role patterns would corrupt them
+    if _is_numbered_placeholder(name):
+        return name
 
     # Strip orphaned trailing ) with no opening (
     if name.endswith(")") and "(" not in name:
@@ -99,28 +127,26 @@ def extract_all_speakers(transcript: str) -> dict:
     """
     Returns {normalized_name: raw_label} for every speaker found in the transcript.
 
-    N1 FIX: Now delegates to speaker_detector.detect_speakers() for robust
-    multi-format extraction (Standard, Zoom, Whisper, Timestamped, Masked, CJK).
-    The previous regex had the timestamp-colon bug: "Kunal Bisht  12:34 PM"
-    produced "Kunal Bisht  12" because "12:34" was matched before the speaker colon.
+    N1 FIX (v3.1): delegates to speaker_detector.detect_speakers() for robust
+    multi-format extraction. Falls back to a minimal local regex on ImportError.
 
-    Falls back to a minimal local regex if speaker_detector is not yet installed.
+    N6 FIX (v3.2): fallback regex now accepts [NAME_N] PII placeholders.
+    The original character class [A-Za-z\u3040-\u9FFF] excluded '[', silently
+    dropping all masked speakers in the fallback path.
     """
-    # N1 FIX: delegate to speaker_detector
     try:
         from utils.speaker_detector import detect_speakers
         result = detect_speakers(transcript)
-        # detect_speakers returns canonical deduplicated names
-        # Map each to itself as raw (role stripping happens in normalize_speaker_name)
         return {name: name for name in result["names"]}
     except ImportError:
         pass
 
-    # Fallback: minimal safe regex (timestamp-colon bug fixed with (?!\d{2}))
+    # N6 FIX: added \[NAME_\d+\] as first alternate so masked speakers are found.
+    # Timestamp-colon guard (?!\d{2}) retained from N1 FIX in v3.1.
     fallback_pattern = re.compile(
         r"(?:\[\d{2}:\d{2}(?::\d{2})?\]\s*)?"
-        r"([A-Za-z\u3040-\u9FFF][^\n:：\[\]]{0,40}?)"
-        r"\s*[:：](?!\d{2})",          # N1 FIX: reject "12:" in timestamps
+        r"(\[NAME_\d+\]|[A-Za-z\u3040-\u9FFF][^\n:：\[\]]{0,40}?)"
+        r"\s*[:：](?!\d{2})",
         re.MULTILINE,
     )
     speakers: dict[str, str] = {}
@@ -138,34 +164,41 @@ def unify_speakers_in_result(result: dict, transcript: str) -> dict:
     """
     Unifies speaker names across all result fields after LLM analysis.
 
-    Problem this solves:
-    - LLM returns "Tanaka" in sentiment but "田中" in speakers array
-    - Hallucination guard flags "Tanaka" as a ghost speaker
-    - This function normalizes all names to match the transcript's actual labels
+    N4 FIX (v3.2): [NAME_N] placeholders are now guarded in _same_person before
+    token-intersection runs. [NAME_1] and [NAME_2] are NEVER merged.
 
-    After this runs:
-    - sentiment[].speaker  → normalized and matched to transcript
-    - speakers[].name      → normalized and matched
-    - action_items[].owner → normalized and matched
-
-    N1/N2/N3 FIX: uses corrected extraction and matching logic throughout.
+    N5 FIX (v3.2): talk_time_pct KeyError is eliminated at the diff-correction
+    step. The sum and the first-speaker write both use .get() with 0 default.
     """
-    known_speakers = extract_all_speakers(transcript)   # N1 FIX
+    known_speakers = extract_all_speakers(transcript)
     normalized_names = set(known_speakers.keys())
 
-    # N2 FIX: load _same_person from speaker_detector for safe matching
+    # ── N4 FIX: load and wrap _same_person with [NAME_N] guard ───────────────
+    # Applied to BOTH the imported path and the inline fallback so the guard
+    # is active regardless of whether speaker_detector is installed.
     try:
-        from utils.speaker_detector import _same_person as _sp_func
-        _same_person = _sp_func
+        from utils.speaker_detector import _same_person as _sp_imported
+
+        def _same_person(a: str, b: str) -> bool:
+            # N4 FIX: placeholders must match exactly — token intersection
+            # strips digits so [NAME_1] and [NAME_2] both become {"name"}.
+            if _is_numbered_placeholder(a) or _is_numbered_placeholder(b):
+                return a.strip() == b.strip()
+            return _sp_imported(a, b)
+
     except ImportError:
-        # Fallback: token-intersection with 3-char guard (mirrors speaker_detector logic)
+        # Inline fallback: token-intersection with 3-char guard
         def _same_person(a: str, b: str) -> bool:
             if a.lower().strip() == b.lower().strip():
                 return True
+            # N4 FIX: guard before token extraction — both [NAME_1] and
+            # [NAME_2] reduce to {"name"} which would incorrectly match.
+            if _is_numbered_placeholder(a) or _is_numbered_placeholder(b):
+                return False
             ta = set(t for t in re.findall(r"[a-zA-Z']+", a.lower())
-                     if t not in {"mr","ms","dr","san","kun"})
+                     if t not in {"mr", "ms", "dr", "san", "kun"})
             tb = set(t for t in re.findall(r"[a-zA-Z']+", b.lower())
-                     if t not in {"mr","ms","dr","san","kun"})
+                     if t not in {"mr", "ms", "dr", "san", "kun"})
             if not ta or not tb:
                 return False
             shorter, longer = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
@@ -176,13 +209,13 @@ def unify_speakers_in_result(result: dict, transcript: str) -> dict:
 
     def _best_match(name: str) -> str:
         """
-        Find the best normalized transcript speaker name for an LLM-returned name.
+        Find the best normalized transcript speaker for an LLM-returned name.
 
         Priority:
         1. Direct match (exact string)
         2. Case-insensitive match
         3. Kanji↔Romaji cross-script (田中 ↔ Tanaka)
-        4. _same_person() token match  ← N2 FIX (replaced loose substring check)
+        4. _same_person() token match  ← N4 FIX: now guards [NAME_N] correctly
         5. Return as-is (no match found)
         """
         n = normalize_speaker_name(name)
@@ -207,14 +240,12 @@ def unify_speakers_in_result(result: dict, transcript: str) -> dict:
             if n in romaji_versions or n.lower() in [r.lower() for r in romaji_versions]:
                 return known
 
-        # 4. N2 FIX: _same_person() instead of "n in known or known in n"
-        #    Old code: "Priya" matched "Priyanka" (substring false positive)
-        #    New code: token intersection with 3-char guard prevents this
+        # 4. N2 FIX (v3.1) + N4 FIX (v3.2): _same_person() with placeholder guard
         for known in normalized_names:
             if _same_person(n, known):
                 return known
 
-        return n  # no match — return as-is
+        return n
 
     # Normalize all speaker fields
     for entry in result.get("sentiment", []):
@@ -228,14 +259,12 @@ def unify_speakers_in_result(result: dict, transcript: str) -> dict:
         if raw_owner and raw_owner.lower() not in ("tbd", "both", "all", "team"):
             item["owner"] = _best_match(raw_owner)
 
-    # ── N3 FIX: deduplicate speakers using _same_person() + cross-script map ──
-    # Old code: exact dict-key match only — missed cross-script duplicates
-    # Extended: also checks Romaji↔Kanji map so "Tanaka" ↔ "田中" are merged.
-    # _same_person() alone cannot do this — it has no knowledge of the name map.
+    # ── N3 FIX (v3.1): deduplicate via _same_person_ext ─────────────────────
+    # N4 FIX (v3.2): _same_person() called here now guards [NAME_N], so
+    # _same_person_ext inherits the fix automatically via the closure.
     def _same_person_ext(a: str, b: str) -> bool:
         if _same_person(a, b):
             return True
-        # Cross-script: Romaji → Kanji
         if a.lower() in _ROMAJI_TO_KANJI and _ROMAJI_TO_KANJI[a.lower()] == b:
             return True
         if b.lower() in _ROMAJI_TO_KANJI and _ROMAJI_TO_KANJI[b.lower()] == a:
@@ -262,16 +291,19 @@ def unify_speakers_in_result(result: dict, transcript: str) -> dict:
     if total_pct > 0 and total_pct != 100:
         for s in deduped:
             s["talk_time_pct"] = round(s.get("talk_time_pct", 0) * 100 / total_pct)
+
+    # N5 FIX (v3.2): use .get() — KeyError when total_pct == 0 and rounding
+    # loop was skipped, leaving talk_time_pct absent from some speaker dicts.
     if deduped:
-        diff = 100 - sum(s["talk_time_pct"] for s in deduped)
+        diff = 100 - sum(s.get("talk_time_pct", 0) for s in deduped)
         if diff:
-            deduped[0]["talk_time_pct"] += diff
+            deduped[0]["talk_time_pct"] = deduped[0].get("talk_time_pct", 0) + diff
 
     result["speakers"] = deduped
     return result
 
 
-# ── ROLE / SENIORITY HINTS — read-only, never modifies name fields ────────────
+# ── ROLE / SENIORITY HINTS ────────────────────────────────────────────────────
 _SENIORITY_RANK_JA = {
     "社長": 8, "代表": 8, "専務": 7, "常務": 6,
     "部長": 5, "課長": 4, "係長": 3, "主任": 2,
@@ -288,10 +320,6 @@ def extract_role_hint(raw_label: str) -> dict:
     """
     Pulls seniority-relevant role from ONE raw speaker label without modifying name.
     Returns {"role": str, "rank": int}. rank=0 means unknown, not junior.
-
-    "Tanaka (Director)" → {"role": "Director", "rank": 5}
-    "田中部長"           → {"role": "部長",     "rank": 5}
-    "Sato"               → {"role": "",          "rank": 0}
     """
     raw  = raw_label.strip()
     role = ""
@@ -315,10 +343,7 @@ def extract_role_hint(raw_label: str) -> dict:
 
 
 def extract_role_hints(transcript: str) -> dict:
-    """
-    Returns {normalized_name: {"role": str, "rank": int}} for all speakers.
-    Names align exactly with the rest of the pipeline via extract_all_speakers().
-    """
+    """Returns {normalized_name: {"role": str, "rank": int}} for all speakers."""
     return {name: extract_role_hint(raw)
             for name, raw in extract_all_speakers(transcript).items()}
 
@@ -327,24 +352,82 @@ def extract_role_hints(transcript: str) -> dict:
 if __name__ == "__main__":
     import json
 
-    transcript = (
+    print("=== speaker_normalizer v3.2 — Self-Tests ===\n")
+    all_pass = True
+
+    # ── N4 FIX: [NAME_N] must NOT merge ──────────────────────────────────────
+    print("--- N4 FIX: [NAME_N] placeholder deduplication ---")
+    result_masked = {
+        "sentiment": [
+            {"speaker": "[NAME_1]", "score": "neutral"},
+            {"speaker": "[NAME_2]", "score": "positive"},
+            {"speaker": "[NAME_3]", "score": "negative"},
+        ],
+        "speakers": [
+            {"name": "[NAME_1]", "talk_time_pct": 40},
+            {"name": "[NAME_2]", "talk_time_pct": 35},
+            {"name": "[NAME_3]", "talk_time_pct": 25},
+        ],
+        "action_items": [
+            {"task": "Send revised proposal", "owner": "[NAME_3]", "deadline": "Friday"},
+        ],
+    }
+    masked_transcript = (
+        "[NAME_1]: ご提案いただいた内容、拝見いたしました。品質面については評価しております。\n"
+        "[NAME_2]: Thank you. We're committed to meeting your Q1 delivery requirements.\n"
+        "[NAME_1]: 予算の部分が、少々難しい状況でございます。\n"
+        "[NAME_3]: I'll send the revised proposal by Friday.\n"
+    )
+
+    fixed_masked = unify_speakers_in_result(result_masked, masked_transcript)
+    speaker_names = [s["name"] for s in fixed_masked["speakers"]]
+    n4_ok = len(speaker_names) == 3
+    sym = "✓" if n4_ok else "✗"
+    print(f"  {sym}  [NAME_1], [NAME_2], [NAME_3] kept as 3 separate speakers")
+    if not n4_ok:
+        print(f"       FAIL: got {len(speaker_names)} speakers — {speaker_names}")
+        all_pass = False
+    else:
+        for s in fixed_masked["speakers"]:
+            print(f"       {s['name']:<20} talk_time={s.get('talk_time_pct', '?')}%")
+
+    total = sum(s.get("talk_time_pct", 0) for s in fixed_masked["speakers"])
+    pct_ok = total == 100
+    sym = "✓" if pct_ok else "✗"
+    print(f"  {sym}  talk_time_pct sums to 100 (got {total})")
+    if not pct_ok:
+        all_pass = False
+    print()
+
+    # ── N5 FIX: talk_time_pct KeyError ───────────────────────────────────────
+    print("--- N5 FIX: talk_time_pct missing key (total_pct == 0) ---")
+    result_no_pct = {
+        "sentiment": [],
+        "speakers": [
+            {"name": "Kumar"},    # no talk_time_pct key
+            {"name": "Sharma"},   # no talk_time_pct key
+        ],
+        "action_items": [],
+    }
+    transcript_no_pct = "Kumar: I'll follow up.\nSharma: Sounds good.\n"
+    try:
+        fixed_no_pct = unify_speakers_in_result(result_no_pct, transcript_no_pct)
+        print("  ✓  No KeyError when talk_time_pct is missing")
+    except KeyError as e:
+        print(f"  ✗  KeyError raised: {e}")
+        all_pass = False
+    print()
+
+    # ── N3 FIX (v3.1 retained): cross-script merge ───────────────────────────
+    print("--- N3 FIX: 田中 + Tanaka cross-script merge ---")
+    transcript_cs = (
         "Kunal (Lead Engineer): Good morning everyone.\n"
         "Tanaka (Director): ありがとうございます。\n"
         "Sato (PM): We have reviewed the proposal.\n"
         "田中: セキュリティについて確認させてください。\n"
         "Tanaka: I will follow up on that.\n"
     )
-
-    print("=== extract_all_speakers ===")
-    speakers = extract_all_speakers(transcript)
-    print(json.dumps(speakers, ensure_ascii=False, indent=2))
-
-    print("\n=== extract_role_hints ===")
-    hints = extract_role_hints(transcript)
-    print(json.dumps(hints, ensure_ascii=False, indent=2))
-
-    # N3 FIX test: 田中 and Tanaka should merge
-    result = {
+    result_cs = {
         "sentiment": [
             {"speaker": "Tanaka (Director)", "score": "neutral"},
             {"speaker": "田中",               "score": "neutral"},
@@ -352,7 +435,7 @@ if __name__ == "__main__":
         ],
         "speakers": [
             {"name": "Tanaka",  "talk_time_pct": 30},
-            {"name": "田中",    "talk_time_pct": 20},   # same person — should merge
+            {"name": "田中",    "talk_time_pct": 20},
             {"name": "Kunal",   "talk_time_pct": 30},
             {"name": "Sato",    "talk_time_pct": 20},
         ],
@@ -360,25 +443,33 @@ if __name__ == "__main__":
             {"task": "Review proposal", "owner": "Tanaka (Director)", "deadline": "Friday"},
         ],
     }
+    fixed_cs = unify_speakers_in_result(result_cs, transcript_cs)
+    tanaka_count = sum(
+        1 for s in fixed_cs["speakers"]
+        if "tanaka" in s["name"].lower() or "田中" in s["name"]
+    )
+    n3_ok = tanaka_count == 1
+    sym = "✓" if n3_ok else "✗"
+    print(f"  {sym}  田中 + Tanaka merged into 1 entry (got {tanaka_count})")
+    if not n3_ok:
+        all_pass = False
+    total_cs = sum(s.get("talk_time_pct", 0) for s in fixed_cs["speakers"])
+    pct_cs_ok = total_cs == 100
+    sym = "✓" if pct_cs_ok else "✗"
+    print(f"  {sym}  talk_time_pct sums to 100 after cross-script merge (got {total_cs})")
+    if not pct_cs_ok:
+        all_pass = False
+    print()
 
-    fixed = unify_speakers_in_result(result, transcript)
+    # ── N6 FIX: fallback regex handles [NAME_N] ───────────────────────────────
+    print("--- N6 FIX: normalize_speaker_name preserves [NAME_N] ---")
+    for placeholder in ["[NAME_1]", "[NAME_2]", "[NAME_10]"]:
+        result_norm = normalize_speaker_name(placeholder)
+        ok = result_norm == placeholder
+        sym = "✓" if ok else "✗"
+        print(f"  {sym}  normalize_speaker_name('{placeholder}') → '{result_norm}'")
+        if not ok:
+            all_pass = False
+    print()
 
-    print("\n=== unify_speakers_in_result ===")
-    print("Speakers after merge:")
-    for s in fixed["speakers"]:
-        print(f"  {s['name']:<20} talk_time={s['talk_time_pct']}%")
-
-    print("\nSentiment after normalization:")
-    for s in fixed["sentiment"]:
-        print(f"  {s['speaker']:<20} score={s['score']}")
-
-    print("\nAction item owner:")
-    for a in fixed["action_items"]:
-        print(f"  owner={a['owner']}")
-
-    # Verify
-    speaker_names = [s["name"] for s in fixed["speakers"]]
-    tanaka_count  = sum(1 for n in speaker_names if "tanaka" in n.lower() or "田中" in n)
-    print(f"\nN3 FIX: 田中 + Tanaka merged into 1 entry: {'✓' if tanaka_count == 1 else '✗'}")
-    total_pct = sum(s["talk_time_pct"] for s in fixed["speakers"])
-    print(f"talk_time_pct sums to 100: {'✓' if total_pct == 100 else f'✗ ({total_pct})'}")
+    print(f"Result: {'ALL PASS ✓' if all_pass else 'FAILURES ✗'}")

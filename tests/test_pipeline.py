@@ -645,6 +645,44 @@ class TestAnalyzerWireUps:
             "Unverified action items are marked as clean."
         )
 
+    def test_fix_tr_speakers_hint_param_on_build_prompt(self):
+        """FIX-TR v9.2: build_prompt() must accept speakers_hint parameter.
+        Previously it always called detect_speakers() on truncated text internally.
+        Speakers in the middle 40% of long transcripts were silently dropped."""
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        assert "speakers_hint: str | None = None" in asrc, (
+            "FIX-TR regression: build_prompt() does not have speakers_hint parameter. "
+            "Speaker detection runs on truncated text — middle-section speakers missed."
+        )
+
+    def test_fix_tr_stage3_preextracts_speakers_before_truncation(self):
+        """FIX-TR v9.2: Stage 3 must extract speakers from full text before truncating."""
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        assert "_ds_full(masked_text)" in asrc, (
+            "FIX-TR regression: full-text speaker extraction missing from Stage 3. "
+            "detect_speakers() is being called on truncated text inside build_prompt()."
+        )
+
+    def test_fix_tr_hint_passed_into_build_prompt(self):
+        """FIX-TR v9.2: pre-extracted hint must be passed to build_prompt()."""
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        assert "speakers_hint=_speakers_hint" in asrc, (
+            "FIX-TR regression: speakers_hint not passed to build_prompt(). "
+            "The pre-extracted hint is computed but never used."
+        )
+
+    def test_fix_tr_extraction_precedes_truncation_in_source(self):
+        """FIX-TR v9.2: speaker extraction must appear before _truncate_transcript."""
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        extract_pos  = asrc.find("_ds_full(masked_text)")
+        truncate_pos = asrc.find("_truncate_transcript(masked_text)")
+        assert extract_pos != -1,  "Full-text speaker extraction line missing"
+        assert truncate_pos != -1, "_truncate_transcript call missing"
+        assert extract_pos < truncate_pos, (
+            "FIX-TR regression: _truncate_transcript runs before speaker extraction. "
+            "detect_speakers() would receive truncated text again."
+        )
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 6. main.py — structural fixes
