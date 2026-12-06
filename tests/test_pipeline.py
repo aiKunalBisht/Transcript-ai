@@ -30,14 +30,21 @@ import types
 _ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(_ROOT))
 
-# Stub out heavy optional dependencies so imports don't fail in CI
+# Stub out heavy optional dependencies so imports don't fail in CI.
+#
+# FIX-STUB-1: "transcription.speaker_normalizer" removed from this list.
+#   The previous empty stub caused:
+#     ImportError: cannot import name 'unify_speakers_in_result'
+#   speaker_normalizer v3.2 is a valid import — do not stub it.
+#
+# FIX-STUB-2: "utils.cache" removed from this list.
+#   The empty stub leaked into test_security.py via shared sys.modules,
+#   causing collection failure: ImportError: cannot import name 'get_cached'.
+#   The real utils.cache loads fine once conftest.py has stubbed chromadb.
 for _stub in [
     "utils.japanese_names",
     "utils.firebase_client",
     "utils.vector_cache",
-    "utils.cache",
-    "utils.logger",
-    "utils.evaluator",
     "utils.scenario_loader",
     "utils.rag_evaluator",
     "analysis.hallucination_guard",
@@ -49,7 +56,6 @@ for _stub in [
     "analysis.nemawashi_sequence",
     "analysis.action_item_extractor",
     "analysis.japanese_tokenizer",
-    "transcription.speaker_normalizer",
     "agents.slide_architect",
     "exporters.pptx_builder",
     "mlflow",
@@ -60,6 +66,24 @@ for _stub in [
 ]:
     if _stub not in sys.modules:
         sys.modules[_stub] = types.ModuleType(_stub)
+
+# ── FIX-STUB-3: Enrich utils.japanese_names stub with required attributes ────
+# The empty stub broke utils.speaker_detector which imports KANJI_TO_ROMAJI
+# and ROMAJI_TO_KANJI at module level. Without these attributes the import
+# raises AttributeError, which _detect() catches as ImportError and calls
+# pytest.skip() — silently skipping all 7 TestSpeakerDetector tests.
+# conftest.py stubs "japanese_names" (no utils. prefix); this enriches
+# "utils.japanese_names" (with prefix) which speaker_detector may use.
+_jn_stub = sys.modules.get("utils.japanese_names")
+if _jn_stub is not None and not hasattr(_jn_stub, "KANJI_TO_ROMAJI"):
+    _jn_stub.KANJI_TO_ROMAJI = {
+        "田中": "tanaka",    "鈴木": "suzuki",
+        "山本": "yamamoto",  "佐藤": "sato",
+        "高橋": "takahashi", "伊藤": "ito",
+        "渡辺": "watanabe",  "中村": "nakamura",
+        "小林": "kobayashi", "加藤": "kato",
+    }
+    _jn_stub.ROMAJI_TO_KANJI = {v: k for k, v in _jn_stub.KANJI_TO_ROMAJI.items()}
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -171,11 +195,8 @@ class TestPIIMasker:
         pii = PIIMask()
         pii.mapping = {"[NAME_1]": "Kunal"}
         pii.reverse = {"Kunal": "[NAME_1]"}
-        # Should restore: standalone NAME_1 with word boundaries
         assert pii.restore("variable NAME_1 is undefined") == "variable Kunal is undefined"
-        # Must NOT restore: NAME_1 inside a longer identifier
         assert pii.restore("MY_NAME_1_field is null") == "MY_NAME_1_field is null"
-        # Must NOT restore: NAME_1 as prefix of NAME_10
         assert pii.restore("NAME_10 spoke") == "NAME_10 spoke"
 
     # ── Round-trip: mask → restore ────────────────────────────────────────────
@@ -202,8 +223,6 @@ class TestSpeakerDetector:
     """Verifies speaker detection handles all transcript formats including PII-masked."""
 
     def _detect(self, text):
-        # Skip gracefully when utils/ isn't on the path (CI / isolated container).
-        # In the real project, utils/speaker_detector.py is always present.
         try:
             from utils.speaker_detector import detect_speakers
         except ImportError:
@@ -532,9 +551,9 @@ class TestAnalysisPrompt:
         m = self._mod()
         data = {
             "sentiment": [
-                {"speaker": "Alice", "valence": -0.7, "score": "neutral"},  # conflict
-                {"speaker": "Bob",   "valence":  0.5, "score": "negative"}, # conflict
-                {"speaker": "Carol", "valence":  0.1, "score": "neutral"},  # agree
+                {"speaker": "Alice", "valence": -0.7, "score": "neutral"},
+                {"speaker": "Bob",   "valence":  0.5, "score": "negative"},
+                {"speaker": "Carol", "valence":  0.1, "score": "neutral"},
             ],
             "speakers": [],
         }
@@ -575,65 +594,61 @@ class TestAnalyzerWireUps:
 
     def test_wire1_normalize_analysis_called_after_parse(self):
         """WIRE-1: normalize_analysis call must appear after _parse(raw) in source."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
-        # normalize_analysis must be called, and must appear near _parse
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "_normalize_analysis(result)" in src, (
             "normalize_analysis not called in analyzer.py — WIRE-1 missing"
         )
 
     def test_wire2_valid_tone_labels_used_in_validate(self):
         """WIRE-2: _VALID_TONES must use VALID_TONE_LABELS, not a hardcoded set."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "_VALID_TONES = VALID_TONE_LABELS" in src, (
             "Hardcoded 6-label tone set still in use — WIRE-2 missing"
         )
-        # The old hardcoded set must be gone
         assert '"deferential","hesitant"' not in src.replace(" ", ""), (
             "Old hardcoded tone set still present alongside VALID_TONE_LABELS"
         )
 
     def test_wire3_task_field_used_in_stage_10b(self):
         """WIRE-3: Stage 10b backfill must read TASK_FIELD, not bare 'task'."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "i.get(TASK_FIELD)" in src, (
             "Stage 10b still using item.get('task') — WIRE-3 missing"
         )
 
     def test_wire3_mock_response_uses_task_field(self):
         """WIRE-3: _mock_response must use TASK_FIELD key, not literal 'task'."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "{TASK_FIELD:" in src, (
             "_mock_response still uses literal 'task' key — WIRE-3 incomplete"
         )
 
     def test_valid_tone_labels_import_present(self):
         """WIRE-2: VALID_TONE_LABELS must be imported from analysis_prompt."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "VALID_TONE_LABELS," in src
 
     def test_pii_fix1_masked_text_in_fallback(self):
         """FIX-1: fallback path must use masked_text, not raw text."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "_no_api_result(masked_text" in src, (
             "FIX-1 regression: fallback path uses unmasked text — PII leak on LLM failure"
         )
 
     def test_fix2_timestamps_extracted_before_normalize(self):
         """FIX-2: raw turn extraction must precede normalize_format."""
-        src = (_ROOT / "analysis" / "analyzer.py").read_text()
+        src = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         extract_pos   = src.find("_raw_turns_with_ts = _extract_turns")
         normalize_pos = src.find("text = normalize_format(text)")
         assert extract_pos != -1, "Timestamp pre-extraction missing"
         assert normalize_pos != -1, "normalize_format call missing"
         assert extract_pos < normalize_pos, (
-            "FIX-2 regression: normalize_format runs before timestamp extraction. "
-            "Timestamps are stripped before talk-time calc can read them."
+            "FIX-2 regression: normalize_format runs before timestamp extraction."
         )
 
     def test_fix4_hallucination_guard_safe_default(self):
         """FIX-4: ImportError path must set hallucination_flag=True (not False)."""
-        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
-        # Locate Stage 11 specifically — not the httpx ImportError at the top
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         stage11_start = asrc.find("Stage 11: hallucination guard")
         assert stage11_start != -1, "Stage 11 hallucination guard section missing"
         stage11 = asrc[stage11_start: stage11_start + 900]
@@ -641,46 +656,39 @@ class TestAnalyzerWireUps:
         assert imp_idx != -1, "No ImportError handler in Stage 11"
         imp_block = stage11[imp_idx: imp_idx + 500]
         assert "= True" in imp_block, (
-            "FIX-4 regression: hallucination_flag not set to True in ImportError handler. "
-            "Unverified action items are marked as clean."
+            "FIX-4 regression: hallucination_flag not set to True in ImportError handler."
         )
 
     def test_fix_tr_speakers_hint_param_on_build_prompt(self):
-        """FIX-TR v9.2: build_prompt() must accept speakers_hint parameter.
-        Previously it always called detect_speakers() on truncated text internally.
-        Speakers in the middle 40% of long transcripts were silently dropped."""
-        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        """FIX-TR v9.2: build_prompt() must accept speakers_hint parameter."""
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "speakers_hint: str | None = None" in asrc, (
-            "FIX-TR regression: build_prompt() does not have speakers_hint parameter. "
-            "Speaker detection runs on truncated text — middle-section speakers missed."
+            "FIX-TR regression: build_prompt() does not have speakers_hint parameter."
         )
 
     def test_fix_tr_stage3_preextracts_speakers_before_truncation(self):
         """FIX-TR v9.2: Stage 3 must extract speakers from full text before truncating."""
-        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "_ds_full(masked_text)" in asrc, (
-            "FIX-TR regression: full-text speaker extraction missing from Stage 3. "
-            "detect_speakers() is being called on truncated text inside build_prompt()."
+            "FIX-TR regression: full-text speaker extraction missing from Stage 3."
         )
 
     def test_fix_tr_hint_passed_into_build_prompt(self):
         """FIX-TR v9.2: pre-extracted hint must be passed to build_prompt()."""
-        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         assert "speakers_hint=_speakers_hint" in asrc, (
-            "FIX-TR regression: speakers_hint not passed to build_prompt(). "
-            "The pre-extracted hint is computed but never used."
+            "FIX-TR regression: speakers_hint not passed to build_prompt()."
         )
 
     def test_fix_tr_extraction_precedes_truncation_in_source(self):
         """FIX-TR v9.2: speaker extraction must appear before _truncate_transcript."""
-        asrc = (_ROOT / "analysis" / "analyzer.py").read_text()
+        asrc = (_ROOT / "analysis" / "analyzer.py").read_text(encoding="utf-8")
         extract_pos  = asrc.find("_ds_full(masked_text)")
         truncate_pos = asrc.find("_truncate_transcript(masked_text)")
         assert extract_pos != -1,  "Full-text speaker extraction line missing"
         assert truncate_pos != -1, "_truncate_transcript call missing"
         assert extract_pos < truncate_pos, (
-            "FIX-TR regression: _truncate_transcript runs before speaker extraction. "
-            "detect_speakers() would receive truncated text again."
+            "FIX-TR regression: _truncate_transcript runs before speaker extraction."
         )
 
 
@@ -692,14 +700,13 @@ class TestMainStructural:
     """Source-level checks for main.py v3.7 fixes — no server startup required."""
 
     def _src(self):
-        return (_ROOT / "main.py").read_text()
+        return (_ROOT / "main.py").read_text(encoding="utf-8")
 
     def test_fix_a_no_asyncio_to_thread_on_analyze(self):
         """FIX-A: asyncio.to_thread must not wrap analyze_transcript."""
         src = self._src()
         assert "asyncio.to_thread(\n            analyze_transcript" not in src, (
-            "FIX-A regression: asyncio.to_thread(analyze_transcript) still present. "
-            "This breaks /analyze-text — async def passed to thread runner returns coroutine."
+            "FIX-A regression: asyncio.to_thread(analyze_transcript) still present."
         )
 
     def test_fix_a_await_analyze_transcript_present(self):
@@ -712,8 +719,7 @@ class TestMainStructural:
         """FIX-B: _get_real_ip function must exist for rate limiter."""
         src = self._src()
         assert "def _get_real_ip(request: Request)" in src, (
-            "FIX-B regression: _get_real_ip not defined. "
-            "Rate limiter uses proxy IP — all users share one rate-limit slot."
+            "FIX-B regression: _get_real_ip not defined."
         )
 
     def test_fix_b_x_forwarded_for_read(self):
@@ -725,16 +731,14 @@ class TestMainStructural:
         """FIX-B: Limiter must use _get_real_ip, not get_remote_address."""
         src = self._src()
         assert "Limiter(key_func=_get_real_ip)" in src, (
-            "FIX-B regression: Limiter still uses get_remote_address. "
-            "Rate limit fires globally for all users behind reverse proxy."
+            "FIX-B regression: Limiter still uses get_remote_address."
         )
 
     def test_fix_c_no_private_import_of_get_groq_key(self):
         """FIX-C: export_pptx must not import private _get_groq_key."""
         src = self._src()
         assert "from analysis.analyzer import _get_groq_key" not in src, (
-            "FIX-C regression: private _get_groq_key still imported in main.py. "
-            "Will break silently if analyzer internals are refactored."
+            "FIX-C regression: private _get_groq_key still imported in main.py."
         )
 
     def test_fix_c_api_key_from_env(self):
@@ -746,9 +750,9 @@ class TestMainStructural:
         """FIX-D: Multi-worker warning must be present in lifespan."""
         src = self._src()
         assert "_WORKER_COUNT > 1" in src, (
-            "FIX-D regression: no multi-worker warning. "
-            "In-memory cache silently breaks /api/last-result under gunicorn."
+            "FIX-D regression: no multi-worker warning."
         )
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 7. hallucination_guard — v2.1 fixes
@@ -768,7 +772,6 @@ class TestHallucinationGuard:
         )
         mod = _iu.module_from_spec(spec)
         sys.modules["analysis.hallucination_guard"] = mod
-        # Stub semantic_validator so the import path fix doesn't need the real module
         import types
         sv = types.ModuleType("analysis.semantic_validator")
         sys.modules["analysis.semantic_validator"] = sv
@@ -781,14 +784,10 @@ class TestHallucinationGuard:
         "Tanaka: Let us review the financial section by Thursday.\n"
     )
 
-    # ── FIX-TF: TASK_FIELD (was the catastrophic bug) ────────────────────────
+    # ── FIX-TF: TASK_FIELD ────────────────────────────────────────────────────
 
     def test_fix_tf_llm_item_task_en_not_flagged(self):
-        """
-        FIX-TF: LLM items use task_en. item.get('task') returned '' for them.
-        _overlap_score('', transcript) = 0.0 < 0.20 → every LLM item flagged.
-        After fix: grounded task_en items must NOT be flagged.
-        """
+        """FIX-TF: LLM items use task_en — grounded items must NOT be flagged."""
         mod = self._load()
         result = mod.verify_action_items(
             [{"task_en": "Send email to client about delay",
@@ -796,8 +795,7 @@ class TestHallucinationGuard:
             self._TRANSCRIPT,
         )
         assert result["verified_count"] == 1, (
-            "FIX-TF regression: LLM task_en item was flagged as hallucinated. "
-            "item.get('task') is probably being used instead of TASK_FIELD."
+            "FIX-TF regression: LLM task_en item was flagged as hallucinated."
         )
         assert result["flagged_count"] == 0
         assert result["verified"][0]["hallucination_flag"] is False
@@ -810,9 +808,7 @@ class TestHallucinationGuard:
               "task_ja": None, "owner": "Ghost", "deadline": "Never"}],
             self._TRANSCRIPT,
         )
-        assert result["flagged_count"] == 1, (
-            "Hallucinated action item was not flagged — threshold may have been lowered."
-        )
+        assert result["flagged_count"] == 1
         assert result["flagged"][0]["hallucination_flag"] is True
 
     def test_fix_tf_legacy_task_key_still_works(self):
@@ -823,9 +819,7 @@ class TestHallucinationGuard:
               "owner": "Tanaka", "deadline": "Thursday"}],
             self._TRANSCRIPT,
         )
-        assert result["verified_count"] == 1, (
-            "Legacy 'task' key broken — rule-based extractor items would all fail."
-        )
+        assert result["verified_count"] == 1
 
     def test_fix_tf_correct_score_in_grounding_dict(self):
         """FIX-TF: task_effective must be > 0 for a grounded LLM item."""
@@ -836,9 +830,7 @@ class TestHallucinationGuard:
             self._TRANSCRIPT,
         )
         item = result["verified"][0]
-        assert item["grounding"]["task_effective"] > 0, (
-            "task_effective is 0.0 — TASK_FIELD not being read correctly."
-        )
+        assert item["grounding"]["task_effective"] > 0
 
     # ── FIX-NONE: None deadline ───────────────────────────────────────────────
 
@@ -852,10 +844,7 @@ class TestHallucinationGuard:
                 self._TRANSCRIPT,
             )
         except AttributeError as e:
-            raise AssertionError(
-                f"FIX-NONE regression: deadline=None raised AttributeError: {e}. "
-                "deadline.lower() called on None."
-            )
+            raise AssertionError(f"FIX-NONE regression: deadline=None raised AttributeError: {e}")
 
     def test_fix_none_task_ja_none_does_not_crash(self):
         """FIX-NONE: task_ja=None (the schema default) must be handled safely."""
@@ -874,10 +863,7 @@ class TestHallucinationGuard:
         mod = self._load()
         s1 = mod._overlap_score("report",  self._TRANSCRIPT)
         s2 = mod._overlap_score("report.", self._TRANSCRIPT)
-        assert s1 == s2, (
-            f"FIX-PUNCT regression: 'report'={s1} != 'report.'={s2}. "
-            "Punctuation is not being stripped from English tokens."
-        )
+        assert s1 == s2
 
     def test_fix_punct_comma_stripped(self):
         """FIX-PUNCT: trailing comma must not reduce overlap score."""
@@ -899,10 +885,7 @@ class TestHallucinationGuard:
               "owner": "Sato", "deadline": "Today"}],
             self._TRANSCRIPT,
         )
-        # Both should be verified — punctuation must not push score below threshold
-        assert r1["verified_count"] == r2["verified_count"], (
-            "FIX-PUNCT: punctuated task scored differently from clean task."
-        )
+        assert r1["verified_count"] == r2["verified_count"]
 
     # ── FIX-JA: Japanese task verification ───────────────────────────────────
 
@@ -921,9 +904,7 @@ class TestHallucinationGuard:
             self._JP_TRANSCRIPT,
         )
         item = (result["verified"] or result["flagged"])[0]
-        assert item["grounding"]["task_token_overlap_ja"] is not None, (
-            "FIX-JA: task_ja not scored for Japanese transcript."
-        )
+        assert item["grounding"]["task_token_overlap_ja"] is not None
 
     def test_fix_ja_task_ja_scores_higher_than_task_en_on_jp_text(self):
         """FIX-JA: Japanese task_ja must outscore English task_en on JP transcript."""
@@ -936,10 +917,7 @@ class TestHallucinationGuard:
         )
         item = (result["verified"] or result["flagged"])[0]
         g = item["grounding"]
-        assert g["task_token_overlap_ja"] > g["task_token_overlap_en"], (
-            "FIX-JA: task_ja score not higher than task_en for Japanese transcript. "
-            "Japanese action items may be incorrectly flagged as hallucinated."
-        )
+        assert g["task_token_overlap_ja"] > g["task_token_overlap_en"]
 
     # ── verify_result master function ─────────────────────────────────────────
 
@@ -979,7 +957,7 @@ class TestHallucinationGuard:
         assert isinstance(out["action_items"], list)
         assert len(out["action_items"]) == 2
         flags = {i["task_en"]: i["hallucination_flag"] for i in out["action_items"]}
-        assert flags["Send email to client"]  is False
+        assert flags["Send email to client"]    is False
         assert flags["Organize picnic on Mars"] is True
 
     def test_verify_result_ghost_speaker_flagged(self):
