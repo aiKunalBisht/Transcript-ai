@@ -1,31 +1,19 @@
 """
-analysis/soft_rejection_detector.py  — TranscriptAI v3.5
+analysis/soft_rejection_detector.py  — TranscriptAI v3.6
 =========================================================
-v3.5 changes vs v3.4:
+v3.6 changes vs v3.5:
 
-E1 FIX: _dedup_by_sentence() added
-    "system has been down" + "been down for" both firing on the same
-    sentence were counted as 2 independent risk events. Now deduplicated
-    at sentence level — highest-confidence signal per sentence wins.
+JP-T1 FIX: Missing JP termination phrases added to JP_TERMINATION_PHRASES.
+    契約を解除させていただきます and お断りさせていただく所存でございます
+    were returning risk_level='NONE' because neither phrase existed in any
+    tier list. Both are unambiguous TIER 1 termination signals in Japanese
+    business communication. Eight new phrases added; zero existing logic changed.
 
-E2 FIX: _classify_risk_category() added
-    Distinguishes ESCALATION (SLA breach, deadline ultimatum, demand)
-    from SOFT_REJECTION (JP/HI cultural indirect deferral) from
-    APPROVAL_GATE / TERMINATION / MIXED / NONE.
-
-E3 FIX: Cultural note split by risk_category
-    HIGH/MEDIUM cultural note previously always said
-    "Japanese and Indian cultures avoid direct refusal" even when
-    every signal was an English SLA breach phrase.
-    Now: ESCALATION → performance complaint note
-         SOFT_REJECTION → cultural deferral note
-         MIXED → combined note
-
-E4 FIX: risk_category added to return dict
-    Downstream modules (analyzer.py sentiment backstop,
-    html_renderer.py insights chip) read this field directly.
-
-All v3.4 patterns and fixes preserved unchanged.
+v3.5 changes (retained):
+    E1 FIX: _dedup_by_sentence() added
+    E2 FIX: _classify_risk_category() added
+    E3 FIX: Cultural note split by risk_category
+    E4 FIX: risk_category added to return dict
 """
 
 import re
@@ -56,7 +44,6 @@ EN_TERMINATION_PHRASES = [
     ("end our business relationship",         "End business relationship"),
     ("this partnership is concluded",         "Concluded"),
     ("this meeting is now concluded",         "Meeting conclusion (often signals formal end)"),
-    # D4 FIX: Missing EN termination variants
     ("won't work for us",                     "Explicit EN rejection — direct and unambiguous"),
     ("that won't work for us",                "Explicit EN rejection"),
     ("not going to work for us",              "Explicit EN rejection"),
@@ -81,12 +68,22 @@ JP_TERMINATION_PHRASES = [
     ("最終的な決断",                  "Final decision"),
     ("関係を終了",                    "Ending the relationship"),
     ("パートナーシップを終了",         "Ending the partnership"),
-    # D3 FIX: Missing JP termination variants
     ("今回は見送りたいと思います",    "Would like to pass this time — explicit polite rejection"),
     ("今回は見送りです",              "Passing this time — explicit rejection"),
     ("見送りとなりました",            "Has been passed on — formal explicit rejection"),
     ("今回は辞退させていただきます",  "Decline this time — formal explicit rejection"),
     ("今回は見送らせていただきます",  "Will pass this time — formal polite rejection"),
+    # v3.6 JP-T1 FIX: missing termination phrases identified by test suite
+    # Explicit contract dissolution — formal/hyper-formal register
+    ("契約を解除させていただきます",        "Will terminate the contract — formal polite (解除 = dissolve/rescind)"),
+    ("契約を解除いたします",               "Will terminate the contract — standard polite form"),
+    ("契約の解除",                          "Contract termination (nominalized — partial match for all conjugated forms)"),
+    ("解約させていただきます",              "Will cancel the contract — common business termination phrasing"),
+    ("ご契約の解除",                        "Contract termination (honorific nominalized — used in formal letters)"),
+    # Explicit refusal / declining future dealings
+    ("お断りさせていただきます",            "Will decline — formal polite explicit refusal"),
+    ("お断りさせていただく所存でございます","Intend to decline — hyper-formal (所存でございます = firm stated intent, senior speaker)"),
+    ("今後のお取引はお断り",               "Declining all future business dealings — explicit relationship termination"),
 ]
 
 
@@ -118,7 +115,6 @@ EN_APPROVAL_GATE_PHRASES = [
     ("executive committee",                                  "Executive-level gate required"),
     ("board approval required",                              "Board gate — not approvable at this level"),
     ("not within my authority",                              "Authority delegation gap"),
-    # D5 FIX: Missing EN approval gate variants
     ("check with legal",                                     "Legal approval gate — cannot proceed without legal sign-off"),
     ("need to check with legal",                             "Legal gate"),
     ("run this by my team",                                  "Internal team review required — no decision yet"),
@@ -218,7 +214,6 @@ EN_HIGH_PHRASES = [
     ("will contact you after the internal review",   "Deferred — awaiting internal process"),
     ("internal review is complete",                  "Approval gated on internal review"),
     ("after the internal review",                    "Decision deferred to after review"),
-    # Deadline ultimatums
     ("if not resolved by",                           "Deadline ultimatum — explicit conditional if unresolved"),
     ("if this is not resolved",                      "Resolution ultimatum — conditional escalation"),
     ("if the problem is not resolved",               "Problem-resolution deadline ultimatum"),
@@ -230,14 +225,12 @@ EN_HIGH_PHRASES = [
     ("resolved by friday",                           "Friday resolution deadline — ultimatum context only"),
     ("resolved by monday",                           "Monday resolution deadline — ultimatum context only"),
     ("fixed by friday",                              "Friday fix deadline — ultimatum context only"),
-    # Written demand signals
     ("demand a written",                             "Formal written demand — complaint escalation to documentation"),
     ("written commitment",                           "Written commitment demanded — accountability escalation"),
     ("written response",                             "Written response demanded — formal escalation signal"),
     ("written guarantee",                            "Written guarantee demanded — high-stakes escalation"),
     ("put it in writing",                            "Demand for written documentation"),
     ("in writing",                                   "Written documentation demanded — formalisation of complaint"),
-    # SLA / system failure signals
     ("system has been down",                         "System downtime complaint — SLA failure context"),
     ("been down for",                                "Extended downtime duration — SLA breach signal"),
     ("hours of downtime",                            "Extended downtime duration complaint"),
@@ -247,7 +240,6 @@ EN_HIGH_PHRASES = [
     ("this keeps happening",                         "Recurring failure — precedes formal escalation"),
     ("happened before",                              "Recurrence signal — second/third occurrence"),
     ("not the first time",                           "Recurrence explicitly stated"),
-    # Escalation warnings
     ("will have to escalate",                        "Formal escalation warning to higher authority"),
     ("need to escalate",                             "Escalation signal"),
     ("taking this further",                          "Escalation to higher level"),
@@ -282,7 +274,7 @@ JP_HIGH_PHRASES = [
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-# HINDI SOFT REJECTION PATTERNS — D1 FIX
+# HINDI SOFT REJECTION PATTERNS
 # ════════════════════════════════════════════════════════════════════════════════
 
 HINDI_SOFT_PATTERNS = [
@@ -312,7 +304,7 @@ HINDI_SOFT_PATTERNS = [
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-# ENGLISH SOFT REJECTION / DEFERRAL PATTERNS — D2 FIX
+# ENGLISH SOFT REJECTION / DEFERRAL PATTERNS
 # ════════════════════════════════════════════════════════════════════════════════
 
 EN_SOFT_PATTERNS = [
@@ -610,12 +602,8 @@ def _dedup(signals: list) -> list:
 
 def _dedup_by_sentence(signals: list, transcript: str) -> list:
     """
-    Event-level dedup: two signals matching the same sentence → keep highest confidence.
-
-    Fixes: "system has been down" + "been down for" both firing on
-    "The system has been down for 6 hours" → 2 signals from 1 event.
-
-    DSA: dict[line_index → best_signal]   O(n·L) — n=signals, L=lines (both <50)
+    E1 FIX: Event-level dedup — two signals matching the same sentence → keep highest confidence.
+    DSA: dict[line_index → best_signal]   O(n·L)
     """
     if not signals:
         return signals
@@ -645,18 +633,7 @@ def _classify_risk_category(
     medium_signals: list,
     low_signals: list,
 ) -> str:
-    """
-    Classify the NATURE of the risk, not just its level.
-
-    TERMINATION    — explicit end-of-contract language
-    ESCALATION     — SLA failure / deadline ultimatum / demand (EN-driven)
-    SOFT_REJECTION — indirect deferral (JP/HI cultural patterns)
-    APPROVAL_GATE  — formal approval hierarchy blocking decision
-    MIXED          — both escalation and soft rejection signals present
-    NONE           — no significant signals
-
-    DSA: O(n) scan of signal lists.
-    """
+    """E2 FIX: Classify the NATURE of the risk, not just its level."""
     if termination_detected:
         return "TERMINATION"
     if approval_gate_detected:
@@ -855,11 +832,10 @@ def detect_soft_rejections(transcript: str) -> dict:
         else:
             low_signals.append(signal)
 
-    # Merge Hindi medium and EN soft medium into medium_signals
     medium_signals.extend(_dedup(hindi_medium))
     medium_signals.extend(_dedup(en_soft_medium))
 
-    # E1 FIX: event-level dedup — removes duplicate signals from the same sentence
+    # E1 FIX: event-level dedup
     high_signals   = _dedup_by_sentence(_dedup(high_signals), transcript)
     medium_signals = _dedup(medium_signals)
     low_signals    = _dedup(low_signals)
@@ -895,7 +871,7 @@ def detect_soft_rejections(transcript: str) -> dict:
     else:
         risk_level = "NONE"
 
-    # E2 FIX: classify the NATURE of the risk, not just the level
+    # E2 FIX: classify the NATURE of the risk
     risk_category = _classify_risk_category(
         termination_detected,
         contract_risk_detected,
@@ -905,7 +881,7 @@ def detect_soft_rejections(transcript: str) -> dict:
         low_signals,
     )
 
-    # E3 FIX: cultural note driven by risk_category, not just risk_level
+    # E3 FIX: cultural note driven by risk_category
     if termination_detected:
         cultural_note = (
             "EXPLICIT TERMINATION DETECTED — this is NOT a soft rejection or "
@@ -931,7 +907,6 @@ def detect_soft_rejections(transcript: str) -> dict:
             "from the authorizing committee is received."
         )
     elif risk_level in ("HIGH", "MEDIUM"):
-        # E3 FIX: split by category — no more generic JP/IN cultural note for EN SLA signals
         if risk_category == "ESCALATION":
             cultural_note = (
                 "Direct escalation detected: SLA failure, explicit deadline ultimatum, "
@@ -967,7 +942,7 @@ def detect_soft_rejections(transcript: str) -> dict:
     # E4 FIX: risk_category added to return dict
     return {
         "risk_level":               risk_level,
-        "risk_category":            risk_category,   # NEW: ESCALATION|SOFT_REJECTION|APPROVAL_GATE|TERMINATION|MIXED|NONE
+        "risk_category":            risk_category,
         "total_signals":            total_signals,
         "termination_detected":     termination_detected,
         "termination_signals":      termination_signals,
